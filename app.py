@@ -28,6 +28,7 @@ def init_db():
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, asset TEXT, occurred_at TEXT, duration_min REAL, cause TEXT, action TEXT, source TEXT, reviewed INTEGER DEFAULT 1, shift TEXT DEFAULT 'A');
  CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY AUTOINCREMENT, asset TEXT, title TEXT, priority TEXT, owner TEXT, due TEXT, status TEXT DEFAULT 'Proposed', created TEXT, rationale TEXT);
  CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER, outcome TEXT, note TEXT, created TEXT);
+ CREATE TABLE IF NOT EXISTS production(id INTEGER PRIMARY KEY AUTOINCREMENT, production_date TEXT, shift TEXT, line TEXT, product TEXT, planned_min REAL, planned_stop_min REAL, run_min REAL, ideal_rate_per_min REAL, total_units INTEGER, good_units INTEGER, rejects INTEGER, batch TEXT);
  CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY AUTOINCREMENT, message TEXT, created TEXT);''')
  if not c.execute('select count(*) from assets').fetchone()[0]:
   c.executemany('insert into assets values(?,?,?,?,?)',ASSETS)
@@ -41,38 +42,78 @@ def init_db():
     c.execute('insert into events(asset,occurred_at,duration_min,cause,action,source,reviewed,shift) values(?,?,?,?,?,?,1,?)',(name,(now-timedelta(days=age,hours=rng.randint(0,8))).isoformat(timespec='minutes'),dur,rng.choice(cause),'Checked, adjusted and returned to service','Demo history',rng.choice(['A','B','C'])))
   c.execute("insert into orders(asset,title,priority,owner,due,status,created,rationale) values(?,?,?,?,?,?,?,?)",('Filler 2','Inspect cap-feed escapement and star-wheel timing','Urgent','R. Kulkarni',(now+timedelta(hours=3)).isoformat(timespec='minutes'),'Proposed',now.isoformat(timespec='minutes'),'Repeat cap-feed / bottle-starwheel stops in the last 7 days; schedule inspection at next safe changeover. Verify with operator before work.'))
   c.execute("insert into activity(message,created) values(?,?)",('AdaptTwin demo workspace initialised — fixture data is synthetic.',now.isoformat(timespec='minutes')))
+ if not c.execute('select count(*) from production').fetchone()[0]:
+  rng=random.Random(240); today=datetime.now().date()
+  for day in range(30):
+   date=(today-timedelta(days=day)).isoformat()
+   for shift in ('A','B','C'):
+    planned_stop=rng.randint(18,48); run_min=round(480-planned_stop-rng.randint(8,35),1); total=int(run_min*40*rng.uniform(.91,.99)); rejects=int(total*rng.uniform(.008,.022)); good=total-rejects
+    product=rng.choice(['Spring Water 500 ml','Spring Water 1 L','Mango Drink 250 ml'])
+    c.execute('insert into production(production_date,shift,line,product,planned_min,planned_stop_min,run_min,ideal_rate_per_min,total_units,good_units,rejects,batch) values(?,?,?,?,?,?,?,?,?,?,?,?)',(date,shift,'Line A',product,480,planned_stop,run_min,40,total,good,rejects,f'{date.replace("-","")}-{shift}-{day+1:03d}'))
  c.commit(); c.close()
 
+def parse_time(value):
+ """Parse ISO timestamps and normalize aware inputs to naive UTC for storage/comparison."""
+ dt=datetime.fromisoformat(str(value).strip().replace('Z','+00:00'))
+ if dt.tzinfo is not None:
+  from datetime import timezone
+  dt=dt.astimezone(timezone.utc).replace(tzinfo=None)
+ return dt
+
+def normalize_time(value): return parse_time(value).isoformat(timespec='minutes')
+
 def data_quality(c):
- total=c.execute('select count(*) from events').fetchone()[0]
- bad=c.execute("select count(*) from events where asset not in (select id from assets) or duration_min<=0 or occurred_at=''").fetchone()[0]
- pending=c.execute('select count(*) from events where reviewed=0').fetchone()[0]
- return {'rows':total,'complete_pct':round(100*(total-bad)/total) if total else 100,'flagged':bad,'needs_review':pending,'checks':['Asset ID exists','Event time present','Duration is positive','Cause and action recorded'],'note':'Completeness checks required fields only; they do not establish measurement accuracy.'}
+ rows=[dict(r) for r in c.execute('select * from events')]
+ total=len(rows); pending=sum(not r['reviewed'] for r in rows); issues=[]; missing=0
+ seen=set()
+ for r in rows:
+  fields=('asset','occurred_at','duration_min','cause','action')
+  absent=[f for f in fields if r.get(f) is None or str(r.get(f)).strip()=='']
+  invalid=[]
+  if r.get('asset') not in {a[0] for a in ASSETS}: invalid.append('unknown asset')
+  try:
+   if float(r.get('duration_min') or 0)<=0: invalid.append('duration must be positive')
+  except (TypeError,ValueError): invalid.append('duration is not numeric')
+  try: parse_time(r.get('occurred_at',''))
+  except (TypeError,ValueError): invalid.append('invalid timestamp')
+  if absent: missing+=1
+  if invalid or absent:
+   issues.append({'id':r['id'],'asset':r.get('asset'),'reasons':list(dict.fromkeys(invalid+['missing '+x for x in absent]))})
+  key=(r.get('asset'),r.get('occurred_at'),r.get('cause'))
+  if key in seen: issues.append({'id':r['id'],'asset':r.get('asset'),'reasons':['possible duplicate event']})
+  seen.add(key)
+ flagged_ids={x['id'] for x in issues}
+ return {'rows':total,'complete_pct':round(100*(total-missing)/total) if total else 100,'flagged':len(flagged_ids),'needs_review':pending,'missing_required':missing,'issues':issues[:50],'checks':['Asset exists','Timestamp parses as ISO 8601','Duration is positive','Cause recorded','Repair action recorded','Possible duplicates flagged'],'note':'Completeness measures non-empty required fields; it does not prove measurements are accurate.'}
 
 def dashboard(c):
  events=[dict(r) for r in c.execute('select * from events order by occurred_at desc')]
  assets=[dict(r) for r in c.execute('select * from assets')]
  now=datetime.now(); results=[]
  for a in assets:
-  hist=[e for e in events if e['asset']==a['id']]; recent=[e for e in hist if (now-datetime.fromisoformat(e['occurred_at'])).days<=30]
-  week=[e for e in hist if (now-datetime.fromisoformat(e['occurred_at'])).days<=7]
+  hist=sorted([e for e in events if e['asset']==a['id']],key=lambda e:parse_time(e['occurred_at']),reverse=True)
+  recent=[e for e in hist if (now-parse_time(e['occurred_at'])).days<=30]
+  week=[e for e in hist if (now-parse_time(e['occurred_at'])).days<=7]
+  latest_three=recent[:3]
   # transparent triage index; deliberately not a learned probability
-  score=min(96, 12+len(week)*11 + (12 if len(recent)>=6 else 0) + (8 if recent and sum(e['duration_min'] for e in recent[-3:])/min(3,len(recent))>25 else 0))
+  score=min(96, 12+len(week)*11 + (12 if len(recent)>=6 else 0) + (8 if latest_three and sum(e['duration_min'] for e in latest_three)/len(latest_three)>25 else 0))
   conf='Low' if len(hist)<5 else ('Medium' if len(hist)<10 else 'High')
   level='High' if score>= sixty else 'Watch' if score>=42 else 'Stable'
   reasons=[]
   if week: reasons.append(f'{len(week)} stoppage'+('s' if len(week)!=1 else '')+' in 7 days')
   if len(recent)>=6: reasons.append('repeat events in 30-day window')
-  if recent and sum(e['duration_min'] for e in recent[-3:])/min(3,len(recent))>25: reasons.append('recent repairs taking longer')
+  if latest_three and sum(e['duration_min'] for e in latest_three)/len(latest_three)>25: reasons.append('latest repair durations are high')
   if not reasons: reasons=['No repeat-stop pattern in available log']
   results.append({**a,'events_7d':len(week),'events_30d':len(recent),'downtime_30d':round(sum(e['duration_min'] for e in recent)), 'score':score,'level':level,'confidence':conf,'reasons':reasons[:3], 'last_seen':hist[0]['occurred_at'] if hist else None})
  orders=[dict(r) for r in c.execute("select * from orders where status not in ('Closed','Rejected') order by case priority when 'Urgent' then 0 when 'High' then 1 else 2 end, due")]
- total_down=sum(x['duration_min'] for x in events if (now-datetime.fromisoformat(x['occurred_at'])).days<=7)
+ total_down=sum(x['duration_min'] for x in events if (now-parse_time(x['occurred_at'])).days<=7)
  causes={}
  for e in events:
-  if (now-datetime.fromisoformat(e['occurred_at'])).days<=30: causes[e['cause']]=causes.get(e['cause'],0)+e['duration_min']
+  if (now-parse_time(e['occurred_at'])).days<=30: causes[e['cause']]=causes.get(e['cause'],0)+e['duration_min']
  pareto=sorted([{'cause':k,'minutes':round(v)} for k,v in causes.items()],key=lambda x:-x['minutes'])[:6]
- return {'assets':results,'orders':orders,'events':events[:30],'quality':data_quality(c),'pareto':pareto,'summary':{'assets':len(assets),'high':sum(x['level']=='High' for x in results),'open_orders':len(orders),'downtime_7d':round(total_down),'oee':84.6,'availability':91.2,'performance':94.1,'quality_rate':98.6,'cost_per_min':180},'activity':[dict(r) for r in c.execute('select * from activity order by id desc limit 8')]}
+ prod=[dict(r) for r in c.execute('select * from production where production_date>=? and production_date<=?',((now.date()-timedelta(days=6)).isoformat(),now.date().isoformat()))]
+ planned=sum(max(0,r['planned_min']-r['planned_stop_min']) for r in prod); runtime=sum(r['run_min'] for r in prod); total_units=sum(r['total_units'] for r in prod); good_units=sum(r['good_units'] for r in prod); ideal=sum(r['ideal_rate_per_min']*r['run_min'] for r in prod)
+ availability=100*runtime/planned if planned else 0; performance=100*total_units/ideal if ideal else 0; quality_rate=100*good_units/total_units if total_units else 0; oee=availability*performance*quality_rate/10000
+ return {'assets':results,'orders':orders,'events':events[:30],'quality':data_quality(c),'pareto':pareto,'summary':{'assets':len(assets),'high':sum(x['level']=='High' for x in results),'open_orders':len(orders),'downtime_7d':round(total_down),'oee':round(oee,1),'availability':round(availability,1),'performance':round(performance,1),'quality_rate':round(quality_rate,1),'cost_per_min':180,'production_rows':len(prod),'total_units':total_units,'good_units':good_units,'rejects':sum(r['rejects'] for r in prod)},'activity':[dict(r) for r in c.execute('select * from activity order by id desc limit 8')]}
 sixty=60
 
 def add_activity(c,msg): c.execute('insert into activity(message,created) values(?,?)',(msg,datetime.now().isoformat(timespec='minutes')))
@@ -87,6 +128,11 @@ class Handler(SimpleHTTPRequestHandler):
   if path=='/api/dashboard':
    c=connect(); out=dashboard(c); c.close(); return self.send_json(out)
   if path=='/api/health': return self.send_json({'ok':True,'service':'AdaptTwin local demo','database':'SQLite'})
+  if path=='/api/review/pending':
+   q=urlparse(self.path).query; from urllib.parse import parse_qs
+   params=parse_qs(q); limit=max(1,min(100,int(params.get('limit',['50'])[0]))); offset=max(0,int(params.get('offset',['0'])[0]))
+   c=connect(); rows=[dict(r) for r in c.execute('select * from events where reviewed=0 order by id limit ? offset ?',(limit,offset))]; total=c.execute('select count(*) from events where reviewed=0').fetchone()[0]; c.close()
+   return self.send_json({'rows':rows,'total':total,'limit':limit,'offset':offset})
   return super().do_GET()
  def do_POST(self):
   path=urlparse(self.path).path; c=connect()
@@ -102,12 +148,27 @@ class Handler(SimpleHTTPRequestHandler):
     oid=int(path.split('/')[-1]); action=body.get('action'); row=c.execute('select * from orders where id=?',(oid,)).fetchone()
     if not row: return self.send_json({'error':'Work order not found.'},404)
     if action=='feedback':
-     outcome=body.get('outcome',''); c.execute('insert into feedback(order_id,outcome,note,created) values(?,?,?,?)',(oid,outcome,body.get('note',''),datetime.now().isoformat(timespec='minutes'))); add_activity(c,f'Outcome recorded for work order #{oid}: {outcome}.')
+     outcome=body.get('outcome','').strip()
+     if row['status']!='Closed': return self.send_json({'error':'Record outcome only after closing the work order.'},409)
+     if not outcome: return self.send_json({'error':'Outcome is required.'},400)
+     c.execute('insert into feedback(order_id,outcome,note,created) values(?,?,?,?)',(oid,outcome,body.get('note',''),datetime.now().isoformat(timespec='minutes'))); add_activity(c,f'Outcome recorded for work order #{oid}: {outcome}.')
     else:
-     statuses={'approve':'Approved','start':'In progress','close':'Closed','reject':'Rejected'}
-     if action not in statuses: return self.send_json({'error':'Unknown workflow action.'},400)
-     c.execute('update orders set status=? where id=?',(statuses[action],oid)); add_activity(c,f'Work order #{oid} {statuses[action].lower()} by supervisor.')
+     transitions={'Proposed':{'approve':'Approved','reject':'Rejected'},'Approved':{'start':'In progress','reject':'Rejected'},'In progress':{'close':'Closed'}}
+     target=transitions.get(row['status'],{}).get(action)
+     if not target: return self.send_json({'error':f'Action {action!r} is not allowed for a {row["status"]} work order.'},409)
+     c.execute('update orders set status=? where id=?',(target,oid)); add_activity(c,f'Work order #{oid} {target.lower()} by supervisor.')
     c.commit(); return self.send_json({'ok':True})
+   if path=='/api/production':
+    fields=['production_date','shift','product','planned_min','planned_stop_min','run_min','ideal_rate_per_min','total_units','good_units']
+    if any(not str(body.get(k,'')).strip() for k in fields): return self.send_json({'error':'Complete every shift production field.'},400)
+    try:
+     date=datetime.strptime(body['production_date'],'%Y-%m-%d').date().isoformat(); planned=float(body['planned_min']); planned_stop=float(body['planned_stop_min']); runtime=float(body['run_min']); rate=float(body['ideal_rate_per_min']); total=int(body['total_units']); good=int(body['good_units'])
+    except (ValueError,TypeError): return self.send_json({'error':'Enter a valid date and numeric production measures.'},400)
+    if body['shift'] not in ('A','B','C') or min(planned,rate)<=0 or min(planned_stop,runtime,total,good)<0 or planned_stop>planned or runtime>planned-planned_stop or good>total: return self.send_json({'error':'Check shift, scheduled time, runtime and good/total unit relationships.'},400)
+    rejects=total-good; batch=f'{date.replace("-","")}-{body["shift"]}-manual'
+    c.execute('delete from production where production_date=? and shift=? and line=?',(date,body['shift'],'Line A'))
+    c.execute('insert into production(production_date,shift,line,product,planned_min,planned_stop_min,run_min,ideal_rate_per_min,total_units,good_units,rejects,batch) values(?,?,?,?,?,?,?,?,?,?,?,?)',(date,body['shift'],'Line A',body['product'].strip(),planned,planned_stop,runtime,rate,total,good,rejects,batch))
+    add_activity(c,f'Production record saved for Line A, shift {body["shift"]} ({date}): {good:,} good units, {rejects:,} rejects.'); c.commit(); return self.send_json({'ok':True,'rejects':rejects})
    if path=='/api/events':
     required=['asset','occurred_at','duration_min','cause']
     if any(not str(body.get(k,'')).strip() for k in required): return self.send_json({'error':'Asset, time, duration and stop cause are required.'},400)
@@ -115,18 +176,30 @@ class Handler(SimpleHTTPRequestHandler):
     try: duration=float(body['duration_min'])
     except: return self.send_json({'error':'Duration must be numeric.'},400)
     if duration<=0: return self.send_json({'error':'Duration must be greater than zero.'},400)
-    c.execute('insert into events(asset,occurred_at,duration_min,cause,action,source,reviewed,shift) values(?,?,?,?,?,?,0,?)',(body['asset'],body['occurred_at'],duration,body['cause'],body.get('action',''),body.get('source','Manual entry'),'A'))
+    try: occurred=normalize_time(body['occurred_at'])
+    except (ValueError,TypeError): return self.send_json({'error':'Timestamp must be a valid ISO 8601 date and time.'},400)
+    c.execute('insert into events(asset,occurred_at,duration_min,cause,action,source,reviewed,shift) values(?,?,?,?,?,?,0,?)',(body['asset'],occurred,duration,body['cause'].strip(),body.get('action','').strip(),body.get('source','Manual entry'),'A'))
     add_activity(c,f'New breakdown entry submitted for review: {body["asset"]} — {body["cause"]}.'); c.commit(); return self.send_json({'ok':True,'id':c.execute('select last_insert_rowid()').fetchone()[0]},201)
    if path=='/api/review':
-    eid=int(body.get('id',0)); c.execute('update events set asset=?,occurred_at=?,duration_min=?,cause=?,action=?,reviewed=1 where id=?',(body['asset'],body['occurred_at'],float(body['duration_min']),body['cause'],body.get('action',''),eid)); add_activity(c,f'Event #{eid} reviewed and accepted.'); c.commit(); return self.send_json({'ok':True})
+    eid=int(body.get('id',0)); row=c.execute('select id from events where id=? and reviewed=0',(eid,)).fetchone()
+    if not row: return self.send_json({'error':'Pending event not found.'},404)
+    if not c.execute('select 1 from assets where id=?',(body.get('asset'),)).fetchone(): return self.send_json({'error':'Select a valid asset.'},400)
+    cause=body.get('cause','').strip();
+    if not cause or not body.get('action','').strip(): return self.send_json({'error':'Cause and repair action are required before acceptance.'},400)
+    duration=float(body.get('duration_min',0));
+    if duration<=0: return self.send_json({'error':'Duration must be positive.'},400)
+    occurred=normalize_time(body.get('occurred_at',''))
+    c.execute('update events set asset=?,occurred_at=?,duration_min=?,cause=?,action=?,reviewed=1 where id=?',(body['asset'],occurred,duration,cause,body['action'].strip(),eid)); add_activity(c,f'Event #{eid} reviewed and accepted.'); c.commit(); return self.send_json({'ok':True})
    if path=='/api/import':
     rows=body.get('rows',[]); imported=0; rejected=[]
     for i,r in enumerate(rows):
      try:
-      if not c.execute('select 1 from assets where id=?',(r['asset'],)).fetchone(): raise ValueError('Unknown asset')
-      d=float(r['duration_min']); datetime.fromisoformat(r['occurred_at'].replace('Z','+00:00'))
+      asset=str(r.get('asset','')).strip(); cause=str(r.get('cause','')).strip(); action=str(r.get('action','')).strip()
+      if not c.execute('select 1 from assets where id=?',(asset,)).fetchone(): raise ValueError('Unknown asset')
+      if not cause: raise ValueError('Cause is required')
+      d=float(r['duration_min']); occurred=normalize_time(r['occurred_at'])
       if d<=0: raise ValueError('Duration must be positive')
-      c.execute('insert into events(asset,occurred_at,duration_min,cause,action,source,reviewed,shift) values(?,?,?,?,?,?,0,?)',(r['asset'],r['occurred_at'],d,r.get('cause',''),r.get('action',''), 'CSV import',r.get('shift','A'))); imported+=1
+      c.execute('insert into events(asset,occurred_at,duration_min,cause,action,source,reviewed,shift) values(?,?,?,?,?,?,0,?)',(asset,occurred,d,cause,action,'CSV import',str(r.get('shift','A')))); imported+=1
      except Exception as e: rejected.append({'row':i+2,'reason':str(e)})
     add_activity(c,f'CSV import: {imported} rows accepted into review; {len(rejected)} rejected.'); c.commit(); return self.send_json({'imported':imported,'rejected':rejected})
    return self.send_json({'error':'Not found'},404)

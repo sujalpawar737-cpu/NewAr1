@@ -15,7 +15,8 @@ Open http://localhost:8000. Python 3.10+; no third-party packages, cloud account
 - Transparent deterministic risk triage based on recent stoppage frequency, repeat causes and repair-time trend. Scores are **heuristics**, not trained failure probabilities or remaining-life estimates; sparse histories are explicitly marked low confidence.
 - Work-order workflow: create, assign, approve, close and record an outcome. Every decision is persisted to SQLite and shown in the activity log.
 - Data-quality report; CSV upload/preview/import with row validation and review queue. Sample template at `data/templates/maintenance_events.csv`.
-- OEE components and downtime Pareto, shift notes, cost exposure (editable illustrative rupees/minute), and a repeatable what-if comparison for maintenance windows.
+- Shift production logging (product, scheduled time, planned stops, runtime, ideal rate, total/good units) with OEE recalculated from those persisted records; the bundled shift history is clearly synthetic.
+- OEE components and downtime Pareto, cost exposure (illustrative rupees/minute), and a what-if discussion aid for maintenance windows. Scenario outputs are explicitly not forecasts.
 - Role selector is a UI demonstration only, not authentication/authorization. JSON API is documented in `docs/API.md`.
 
 ## Data provenance and honest limits

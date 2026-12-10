@@ -30,5 +30,28 @@ class AdaptTwinTests(unittest.TestCase):
             self.assertIn(a['level'],['High','Watch','Stable'])
             self.assertNotIn('probability',a)
         c.close()
+    def test_oee_is_derived_from_shift_records(self):
+        c=app.connect(); d=app.dashboard(c)
+        self.assertEqual(d['summary']['production_rows'],21)
+        self.assertGreater(d['summary']['availability'],0)
+        self.assertGreater(d['summary']['performance'],0)
+        self.assertGreater(d['summary']['quality_rate'],0)
+        self.assertAlmostEqual(d['summary']['oee'],round(d['summary']['availability']*d['summary']['performance']*d['summary']['quality_rate']/10000,1),places=1)
+        c.close()
+    def test_timezone_timestamps_are_normalized(self):
+        self.assertEqual(app.normalize_time('2026-12-10T12:00:00+05:30'),'2026-12-10T06:30')
+        self.assertEqual(app.normalize_time('2026-12-10T06:30:00Z'),'2026-12-10T06:30')
+    def test_quality_flags_missing_repair_action(self):
+        c=app.connect(); c.execute("insert into events(asset,occurred_at,duration_min,cause,action,reviewed) values(?,?,?,?,?,1)",('Filler 2','2026-12-10T09:00',8,'Test stop','')); c.commit()
+        q=app.data_quality(c)
+        self.assertEqual(q['missing_required'],1)
+        self.assertGreater(q['flagged'],0)
+        c.close()
+    def test_imported_records_are_reviewable(self):
+        c=app.connect()
+        c.execute("insert into events(asset,occurred_at,duration_min,cause,action,reviewed) values(?,?,?,?,?,0)",('Filler 2',app.normalize_time('2026-12-10T09:00:00+05:30'),8,'Test stop',''))
+        c.commit()
+        self.assertEqual(app.data_quality(c)['needs_review'],1)
+        c.close()
 
 if __name__=='__main__': unittest.main()
